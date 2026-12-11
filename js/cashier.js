@@ -2,8 +2,8 @@
 // منفصلة تمامًا عن customers.js/suppliers.js عمدًا حتى لا تتأثر واجهة المالك إطلاقًا بهذا التعديل المؤقت
 import * as db from './database.js';
 import { getCurrentUser, signOut } from './auth.js';
-import { formatMoney, formatDateTime, formatDate, escapeHtml, fuzzyMatch, debounce, isValidPhone } from './utils.js';
-import { confirmDialog, emptyState, renderPaginatedList, toastError, toastSuccess, setLoading, openSheet, closeSheet } from './ui.js';
+import { formatMoney, formatDateTime, formatDate, escapeHtml, fuzzyMatch, debounce } from './utils.js';
+import { confirmDialog, emptyState, renderPaginatedList } from './ui.js';
 
 const LIST_LIMIT = 80;
 let cashierDebtCycle = 'all';
@@ -61,11 +61,14 @@ const CASHIER_CUSTOMER_TABS = {
   credit: { label: 'له', icon: '💰', color: 'var(--success)', bg: 'var(--success-light)', filter: c => c.balance < 0, amount: c => -c.balance }
 };
 
-// الهيكل الثابت (بطاقات الإحصاء + التبويبان + مربع البحث + زر الإضافة) يُبنى مرة واحدة فقط؛ عنصر input لا
-// يُعاد إنشاؤه أبدًا بعدها - كل ضغطة تُحدّث فقط منطقة النتائج الفرعية (#cashier-customer-results) لمنع فقدان
-// الأحرف أثناء الكتابة السريعة
+// الهيكل الثابت (بطاقات الإحصاء + التبويبان + مربع البحث) يُبنى مرة واحدة فقط؛ عنصر input لا يُعاد إنشاؤه
+// أبدًا بعدها - كل ضغطة تُحدّث فقط منطقة النتائج الفرعية (#cashier-customer-results) لمنع فقدان الأحرف أثناء
+// الكتابة السريعة. لا يوجد زر إضافة زبون هنا عمدًا - واجهة الكاشير عرض فقط بلا أي إجراء مالي أو إداري
 function renderCustomerListView(container, customers, query) {
   let activeTab = 'debt';
+  // "إجمالي الزبائن في النظام" هنا يعني إجمالي من له حركة حساب فعلية (مدين أو دائن) لا كل الزبائن المسجَّلين -
+  // زبون برصيد صفر لا يُحتسَب بهذا المجموع، تمامًا كما لا يظهر بأي من التبويبين
+  const activeCustomersCount = customers.filter(c => c.balance !== 0).length;
 
   const statCardHtml = (key) => {
     const m = CASHIER_CUSTOMER_TABS[key];
@@ -87,7 +90,7 @@ function renderCustomerListView(container, customers, query) {
       ${statCardHtml('credit')}
     </div>
     <div class="card" style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;margin-bottom:10px;">
-      <span style="font-weight:800;font-size:17px;">${customers.length}</span>
+      <span style="font-weight:800;font-size:17px;">${activeCustomersCount}</span>
       <span style="color:var(--text-muted);font-size:13px;font-weight:600;">👥 إجمالي الزبائن في النظام</span>
     </div>
     <div class="seg-tabs" id="cashier-customer-tabs">
@@ -98,8 +101,7 @@ function renderCustomerListView(container, customers, query) {
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
       <input type="text" id="cashier-customer-search" placeholder="ابحث بالاسم أو الهاتف..." value="${escapeHtml(query)}">
     </div>
-    <button class="btn btn-primary btn-block" id="cashier-add-customer-btn" style="margin-bottom:14px;">+ إضافة زبون</button>
-    <div class="card" style="padding:6px 10px;" id="cashier-customer-results"></div>
+    <div class="card" style="padding:6px 10px;margin-top:14px;" id="cashier-customer-results"></div>
   `;
 
   const renderResults = (q) => {
@@ -115,43 +117,12 @@ function renderCustomerListView(container, customers, query) {
   renderResults(query);
 
   container.querySelector('#cashier-customer-search').oninput = debounce((e) => renderResults(e.target.value), 150);
-  container.querySelector('#cashier-add-customer-btn').onclick = () => openCashierAddCustomerSheet(container);
   container.querySelectorAll('#cashier-customer-tabs .seg-tab').forEach(btn => btn.onclick = () => {
     if (btn.dataset.tab === activeTab) return;
     activeTab = btn.dataset.tab;
     container.querySelectorAll('#cashier-customer-tabs .seg-tab').forEach(b => b.classList.toggle('active', b === btn));
     renderResults(container.querySelector('#cashier-customer-search').value);
   });
-}
-
-// شيت إضافة زبون مستقل تمامًا عن openAddCustomerSheet بـcustomers.js عمدًا (نفس مبدأ عزل الملف المذكور
-// بترويسة الملف) - إضافة زبون وحدها إجراء غير مالي وغير إداري (لا تعديل/حذف/دفعات)، فتبقى منسجمة مع طبيعة
-// واجهة الكاشير المبسَّطة بينما تحافظ على الاستقلال الكامل عن واجهة المالك
-function openCashierAddCustomerSheet(container) {
-  const overlay = openSheet(`
-    <div class="sheet-header"><h3>+ إضافة زبون</h3></div>
-    <div class="form-group"><label>الاسم</label><input type="text" id="cnc-name" placeholder="اسم الزبون"></div>
-    <div class="form-group"><label>رقم الهاتف (اختياري)</label><input type="tel" id="cnc-phone" placeholder="05xxxxxxxx"></div>
-    <button class="btn btn-primary btn-block" id="cnc-save">حفظ</button>
-  `, { onOpen: (el) => el.querySelector('#cnc-name').focus() });
-
-  overlay.querySelector('#cnc-save').onclick = async () => {
-    const name = overlay.querySelector('#cnc-name').value.trim();
-    if (!name) return toastError('أدخل اسم الزبون');
-    const phone = overlay.querySelector('#cnc-phone').value.trim();
-    if (!isValidPhone(phone)) return toastError('رقم الجوال يجب أن يكون 10 أرقام فقط');
-    const btn = overlay.querySelector('#cnc-save');
-    setLoading(btn, true, 'جاري الحفظ...');
-    try {
-      await db.addCustomer({ name, phone });
-      closeSheet();
-      toastSuccess('تم إضافة الزبون');
-      renderCashierCustomerList(container);
-    } catch (err) {
-      toastError('حدث خطأ أثناء حفظ الزبون. حاول مرة أخرى.');
-      setLoading(btn, false);
-    }
-  };
 }
 
 function cashierCycleBadge(customer) {

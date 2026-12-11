@@ -2,8 +2,8 @@
 // منفصلة تمامًا عن customers.js/suppliers.js عمدًا حتى لا تتأثر واجهة المالك إطلاقًا بهذا التعديل المؤقت
 import * as db from './database.js';
 import { getCurrentUser, signOut } from './auth.js';
-import { formatMoney, formatDateTime, formatDate, escapeHtml, fuzzyMatch, debounce } from './utils.js';
-import { confirmDialog, emptyState, renderPaginatedList } from './ui.js';
+import { formatMoney, formatDateTime, formatDate, escapeHtml, fuzzyMatch, debounce, isValidPhone } from './utils.js';
+import { confirmDialog, emptyState, renderPaginatedList, toastError, toastSuccess, setLoading, openSheet, closeSheet } from './ui.js';
 
 const LIST_LIMIT = 80;
 let cashierDebtCycle = 'all';
@@ -52,44 +52,106 @@ export async function renderCashierCustomerList(container) {
   renderCustomerListView(container, customers, '');
 }
 
-// الهيكل الثابت (بطاقات الإحصاء + مربع البحث) يُبنى مرة واحدة فقط؛ عنصر input لا يُعاد إنشاؤه أبدًا بعدها -
-// كل ضغطة تُحدّث فقط منطقة النتائج الفرعية (#cashier-customer-results) لمنع فقدان الأحرف أثناء الكتابة السريعة
+// تبويبان منفصلان تمامًا: "عليه" (صافي الرصيد الحالي > 0 فقط) و"له" (صافي الرصيد الحالي < 0 فقط) - الاعتماد
+// على c.balance مباشرة (صافي الرصيد الحالي الجاهز من getCustomersWithBalance، لا مجموع حركات تاريخية)، فزبون
+// برصيد صفر لا يظهر بأي تبويب إطلاقًا. بطاقتا الإحصاء ثابتتان (ملخص شامل) ولا تتأثران بالتبويب النشط - فقط
+// القائمة تتغيّر، وتُحدَّث فورًا من renderResults بلا أي إعادة تحميل كاملة للشاشة
+const CASHIER_CUSTOMER_TABS = {
+  debt: { label: 'عليه', icon: '📈', color: 'var(--danger)', bg: 'var(--danger-light)', filter: c => c.balance > 0, amount: c => c.balance },
+  credit: { label: 'له', icon: '💰', color: 'var(--success)', bg: 'var(--success-light)', filter: c => c.balance < 0, amount: c => -c.balance }
+};
+
+// الهيكل الثابت (بطاقات الإحصاء + التبويبان + مربع البحث + زر الإضافة) يُبنى مرة واحدة فقط؛ عنصر input لا
+// يُعاد إنشاؤه أبدًا بعدها - كل ضغطة تُحدّث فقط منطقة النتائج الفرعية (#cashier-customer-results) لمنع فقدان
+// الأحرف أثناء الكتابة السريعة
 function renderCustomerListView(container, customers, query) {
-  const monthlyCount = customers.filter(c => c.payment_cycle === 'monthly').length;
-  const weeklyCount = customers.filter(c => c.payment_cycle === 'weekly').length;
+  let activeTab = 'debt';
+
+  const statCardHtml = (key) => {
+    const m = CASHIER_CUSTOMER_TABS[key];
+    const rows = customers.filter(m.filter);
+    const total = rows.reduce((s, c) => s + m.amount(c), 0);
+    return `
+      <div class="stat-card" style="flex:1;background:${m.bg};">
+        <div class="stat-label" style="color:${m.color};font-weight:800;">${m.icon} ${m.label}</div>
+        <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:4px;gap:6px;">
+          <div><div class="stat-value" style="color:${m.color};">${rows.length}</div><div class="stat-label">عدد الزبائن</div></div>
+          <div style="text-align:left;"><div class="stat-value" style="color:${m.color};font-size:16.5px;">${formatMoney(total)}</div><div class="stat-label">إجمالي المبالغ</div></div>
+        </div>
+      </div>`;
+  };
+
   container.innerHTML = `
-    <div style="display:flex;gap:10px;margin-bottom:14px;">
-      <div class="stat-card" style="flex:1;align-items:center;text-align:center;">
-        <div class="stat-label">👥 الكل</div>
-        <div class="stat-value">${customers.length}</div>
-      </div>
-      <div class="stat-card" style="flex:1;align-items:center;text-align:center;">
-        <div class="stat-label">🗓️ شهري</div>
-        <div class="stat-value">${monthlyCount}</div>
-      </div>
-      <div class="stat-card" style="flex:1;align-items:center;text-align:center;">
-        <div class="stat-label">🗓️ أسبوعي</div>
-        <div class="stat-value">${weeklyCount}</div>
-      </div>
+    <div style="display:flex;gap:10px;margin-bottom:10px;">
+      ${statCardHtml('debt')}
+      ${statCardHtml('credit')}
+    </div>
+    <div class="card" style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;margin-bottom:10px;">
+      <span style="font-weight:800;font-size:17px;">${customers.length}</span>
+      <span style="color:var(--text-muted);font-size:13px;font-weight:600;">👥 إجمالي الزبائن في النظام</span>
+    </div>
+    <div class="seg-tabs" id="cashier-customer-tabs">
+      <button class="seg-tab active" data-tab="debt">${CASHIER_CUSTOMER_TABS.debt.icon} ${CASHIER_CUSTOMER_TABS.debt.label}</button>
+      <button class="seg-tab" data-tab="credit">${CASHIER_CUSTOMER_TABS.credit.icon} ${CASHIER_CUSTOMER_TABS.credit.label}</button>
     </div>
     <div class="search-box">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
       <input type="text" id="cashier-customer-search" placeholder="ابحث بالاسم أو الهاتف..." value="${escapeHtml(query)}">
     </div>
+    <button class="btn btn-primary btn-block" id="cashier-add-customer-btn" style="margin-bottom:14px;">+ إضافة زبون</button>
     <div class="card" style="padding:6px 10px;" id="cashier-customer-results"></div>
   `;
 
   const renderResults = (q) => {
-    const filtered = q ? customers.filter(c => fuzzyMatch(c.name, q) || (c.phone && c.phone.includes(q))) : customers;
+    const tabMeta = CASHIER_CUSTOMER_TABS[activeTab];
+    const tabCustomers = customers.filter(tabMeta.filter);
+    const filtered = q ? tabCustomers.filter(c => fuzzyMatch(c.name, q) || (c.phone && c.phone.includes(q))) : tabCustomers;
     const resultsEl = container.querySelector('#cashier-customer-results');
     renderPaginatedList(resultsEl, filtered, cashierCustomerRow, {
-      emptyIcon: '👥', emptyText: 'لا يوجد زبائن',
+      emptyIcon: '👥', emptyText: `لا يوجد زبائن ${activeTab === 'debt' ? 'مدينون' : 'دائنون'}`, emptySubtext: 'جرّب تبويبًا آخر أو عدّل كلمة البحث',
       onRender: () => resultsEl.querySelectorAll('[data-open]').forEach(el => el.onclick = () => { window.location.hash = `#/customers/${el.dataset.open}`; })
     });
   };
   renderResults(query);
 
   container.querySelector('#cashier-customer-search').oninput = debounce((e) => renderResults(e.target.value), 150);
+  container.querySelector('#cashier-add-customer-btn').onclick = () => openCashierAddCustomerSheet(container);
+  container.querySelectorAll('#cashier-customer-tabs .seg-tab').forEach(btn => btn.onclick = () => {
+    if (btn.dataset.tab === activeTab) return;
+    activeTab = btn.dataset.tab;
+    container.querySelectorAll('#cashier-customer-tabs .seg-tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderResults(container.querySelector('#cashier-customer-search').value);
+  });
+}
+
+// شيت إضافة زبون مستقل تمامًا عن openAddCustomerSheet بـcustomers.js عمدًا (نفس مبدأ عزل الملف المذكور
+// بترويسة الملف) - إضافة زبون وحدها إجراء غير مالي وغير إداري (لا تعديل/حذف/دفعات)، فتبقى منسجمة مع طبيعة
+// واجهة الكاشير المبسَّطة بينما تحافظ على الاستقلال الكامل عن واجهة المالك
+function openCashierAddCustomerSheet(container) {
+  const overlay = openSheet(`
+    <div class="sheet-header"><h3>+ إضافة زبون</h3></div>
+    <div class="form-group"><label>الاسم</label><input type="text" id="cnc-name" placeholder="اسم الزبون"></div>
+    <div class="form-group"><label>رقم الهاتف (اختياري)</label><input type="tel" id="cnc-phone" placeholder="05xxxxxxxx"></div>
+    <button class="btn btn-primary btn-block" id="cnc-save">حفظ</button>
+  `, { onOpen: (el) => el.querySelector('#cnc-name').focus() });
+
+  overlay.querySelector('#cnc-save').onclick = async () => {
+    const name = overlay.querySelector('#cnc-name').value.trim();
+    if (!name) return toastError('أدخل اسم الزبون');
+    const phone = overlay.querySelector('#cnc-phone').value.trim();
+    if (!isValidPhone(phone)) return toastError('رقم الجوال يجب أن يكون 10 أرقام فقط');
+    const btn = overlay.querySelector('#cnc-save');
+    setLoading(btn, true, 'جاري الحفظ...');
+    try {
+      await db.addCustomer({ name, phone });
+      closeSheet();
+      toastSuccess('تم إضافة الزبون');
+      renderCashierCustomerList(container);
+    } catch (err) {
+      toastError('حدث خطأ أثناء حفظ الزبون. حاول مرة أخرى.');
+      setLoading(btn, false);
+    }
+  };
 }
 
 function cashierCycleBadge(customer) {
